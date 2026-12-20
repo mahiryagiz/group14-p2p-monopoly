@@ -20,6 +20,7 @@ export function createNetwork() {
   let peer = null;
   let playerName = '';
   let hostId = null;
+  let resolvePeerList = null;
 
   const connections = new Map();
   const knownPeers = new Map();
@@ -146,7 +147,19 @@ export function createNetwork() {
             const player = { id, name };
 
             knownPeers.set(id, player);
-            joinListeners.forEach(callback => callback(player));
+
+            if (peer.id === hostId) {
+              const ids = [...knownPeers.keys()]
+                .filter(peerId => peerId !== id);
+
+              connection.send(
+                controlMessage('PEERS', { ids })
+              );
+            }
+
+            joinListeners.forEach(
+              callback => callback(player)
+            );
           }
 
           clearTimeout(timeout);
@@ -163,10 +176,27 @@ export function createNetwork() {
         }
 
         if (message.type === 'PEERS') {
+          if (
+            id === hostId &&
+            Array.isArray(message.payload?.ids) &&
+            resolvePeerList
+          ) {
+            const ids = [...new Set(message.payload.ids)]
+              .filter(peerId =>
+                typeof peerId === 'string' &&
+                peerId !== peer.id &&
+                peerId !== hostId
+              );
+
+            resolvePeerList(ids);
+          }
+
           return;
         }
 
-        messageListeners.forEach(callback => callback(message));
+        messageListeners.forEach(
+          callback => callback(message)
+        );
       });
 
       connection.on('close', () => {
@@ -187,11 +217,11 @@ export function createNetwork() {
   }
 
   async function createRoom(name) {
-    playerName = validateName(name);
-
     if (peer) {
       throw new Error('A connection already exists.');
     }
+
+    playerName = validateName(name);
 
     const code = generateRoomCode();
 
@@ -203,12 +233,11 @@ export function createNetwork() {
   }
 
   async function joinRoom(code, name) {
-    playerName = validateName(name);
-
     if (peer) {
       throw new Error('A connection already exists.');
     }
 
+    playerName = validateName(name);
     code = String(code).trim().toUpperCase();
 
     if (!/^[A-Z2-9]{6}$/.test(code)) {
@@ -217,20 +246,54 @@ export function createNetwork() {
 
     hostId = ROOM_PREFIX + code;
 
+    let listTimeout;
+
     try {
       await initializePeer();
 
-      const connection = peer.connect(hostId, {
+      const hostConnection = peer.connect(hostId, {
         reliable: true,
         serialization: 'json',
       });
 
-      await registerConnection(connection);
+      const peerListPromise = new Promise((resolve, reject) => {
+        resolvePeerList = resolve;
+
+        listTimeout = setTimeout(() => {
+          reject(new Error('Peer list timed out.'));
+        }, CONNECTION_TIMEOUT);
+      });
+
+      const [, ids] = await Promise.all([
+        registerConnection(hostConnection),
+        peerListPromise,
+      ]);
+
+      clearTimeout(listTimeout);
+      resolvePeerList = null;
+
+      await Promise.all(
+        ids.map(id => {
+          if (knownPeers.has(id)) {
+            return Promise.resolve(id);
+          }
+
+          const connection = peer.connect(id, {
+            reliable: true,
+            serialization: 'json',
+          });
+
+          return registerConnection(connection);
+        })
+      );
 
       return { hostId, code };
     } catch (error) {
       close();
       throw error;
+    } finally {
+      clearTimeout(listTimeout);
+      resolvePeerList = null;
     }
   }
 
