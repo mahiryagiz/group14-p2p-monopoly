@@ -7,8 +7,8 @@
 //   - Every peer checks every move with the same rules (validateAction), so a forged or
 //     out-of-turn move is refused by all of them, not by a central server.
 // A peer that joins late, misses a move or disagrees asks for a SNAPSHOT of the whole state.
-// The coordinator (the connected peer with the smallest id) answers conflicts and announces
-// players who disconnect, so every peer settles on the same result.
+// The coordinator (the first active, connected player; before the game, the room creator)
+// settles conflicts and announces players who disconnect, so every peer reaches the same result.
 
 import { applyAction, validateAction } from '../game/rules.js';
 
@@ -33,16 +33,35 @@ export function createSync(net, { gapTimeoutMs = GAP_TIMEOUT_MS } = {}) {
   let left = false;
   let syncing = false; // waiting for a snapshot
   let snapshotFrom = null;
+  let snapshotTimer = null;
   let gapTimer = null;
 
   const peers = new Map(); // id -> name, everyone in the room including this peer
   const pending = new Map(); // seq -> ACTION message that arrived before its turn
+  const departed = new Set(); // peers that disconnected; announced once the coordinator can
   const stateListeners = [];
   const trafficListeners = [];
 
   const selfId = () => net.selfId();
   const nameOf = (id) => peers.get(id) ?? 'a peer';
-  const coordinator = () => [...peers.keys()].sort()[0];
+
+  /** Every peer works this out from the same shared state, so they all pick the same one. */
+  function coordinator() {
+    if (state?.phase === 'playing') {
+      const player = state.players.find((p) => p.status === 'active' && peers.has(p.id));
+      if (player) return player.id;
+    }
+    if (hostId && peers.has(hostId)) return hostId;
+    return [...peers.keys()].sort()[0];
+  }
+
+  /** The game's rules, plus: only the room creator may start a game. */
+  function check(action, from) {
+    if (action?.type === 'START_GAME' && from !== hostId) {
+      return failure('NOT_HOST', 'Only the room creator can start the game.');
+    }
+    return validateAction(state, action, from);
+  }
 
   // ---------- what the UI sees ----------
 
@@ -89,7 +108,7 @@ export function createSync(net, { gapTimeoutMs = GAP_TIMEOUT_MS } = {}) {
     if (left) return failure('LEFT', 'You have left this room.');
     if (!roomCode) return failure('NOT_CONNECTED', 'Create or join a room first.');
     if (syncing) return failure('SYNCING', 'Catching up with the other players. Try again in a moment.');
-    const problem = validateAction(state, action, selfId());
+    const problem = check(action, selfId());
     if (problem) return problem;
 
     const result = applyAction(state, action);
@@ -107,7 +126,9 @@ export function createSync(net, { gapTimeoutMs = GAP_TIMEOUT_MS } = {}) {
     traffic({ direction: 'in', type: message.type, action: isAction ? message.payload?.type : undefined, seq: isAction ? message.seq : undefined, peerId: message.from });
 
     if (isAction) receiveAction(message);
-    else if (message.type === 'SNAPSHOT_REQUEST') send('SNAPSHOT', { state, seq }, message.from);
+    else if (message.type === 'SNAPSHOT_REQUEST') {
+      if (!syncing) send('SNAPSHOT', { state, seq }, message.from); // never hand out a stale copy
+    }
     else if (message.type === 'SNAPSHOT') receiveSnapshot(message);
     // HELLO, PEERS and LEAVE belong to the network layer.
   }
@@ -132,7 +153,7 @@ export function createSync(net, { gapTimeoutMs = GAP_TIMEOUT_MS } = {}) {
 
   /** Applies a move from another peer. Returns false when the move is refused. */
   function applyRemote(message) {
-    const problem = validateAction(state, message.payload, message.from);
+    const problem = check(message.payload, message.from);
     if (problem) {
       emit([syncEvent(`Refused a move from ${nameOf(message.from)}: ${problem.message}`)]);
       return false;
@@ -158,6 +179,7 @@ export function createSync(net, { gapTimeoutMs = GAP_TIMEOUT_MS } = {}) {
     } else {
       waitForGap();
     }
+    announceDepartures();
   }
 
   function waitForGap() {
@@ -178,6 +200,15 @@ export function createSync(net, { gapTimeoutMs = GAP_TIMEOUT_MS } = {}) {
     syncing = true;
     snapshotFrom = target;
     send('SNAPSHOT_REQUEST', {}, target);
+    // No answer (the peer is itself catching up, or gone): ask someone else.
+    snapshotTimer = setTimeout(() => {
+      const asked = snapshotFrom;
+      syncing = false;
+      snapshotFrom = null;
+      const next = [...peers.keys()].filter((id) => id !== selfId() && id !== asked).sort()[0];
+      if (next) requestSnapshot(`${nameOf(asked)} did not answer`, next);
+      else emit();
+    }, gapTimeoutMs * 2);
     emit(reason ? [syncEvent(`Out of sync (${reason}). Asking ${nameOf(target)} for the game state.`)] : []);
   }
 
@@ -202,6 +233,7 @@ export function createSync(net, { gapTimeoutMs = GAP_TIMEOUT_MS } = {}) {
     commit(snapshot, snapshotSeq);
     syncing = false;
     snapshotFrom = null;
+    clearTimeout(snapshotTimer);
     emit(snapshotSeq ? [syncEvent(`Synced with ${nameOf(message.from)} at move #${snapshotSeq}.`)] : []);
     drainPending();
   }
@@ -210,25 +242,38 @@ export function createSync(net, { gapTimeoutMs = GAP_TIMEOUT_MS } = {}) {
 
   net.onMessage(receive);
 
+  /**
+   * Only the coordinator announces departures, so each PLAYER_LEFT is made once. It checks
+   * again after every leave, move and snapshot, so a departure it could not announce at once
+   * (it was catching up, or was not yet coordinator) is announced as soon as it can.
+   */
+  function announceDepartures() {
+    for (const id of departed) {
+      if (syncing || left || state?.phase !== 'playing' || selfId() !== coordinator()) return;
+      const player = state.players.find((p) => p.id === id);
+      if (player?.status === 'active' && !peers.has(id)) dispatch({ type: 'PLAYER_LEFT', id });
+    }
+  }
+
   net.onPeerJoin(({ id, name }) => {
     peers.set(id, name);
+    departed.delete(id);
     emit();
   });
 
   net.onPeerLeave((id) => {
     if (!peers.has(id)) return;
+    const name = nameOf(id);
     peers.delete(id);
+    departed.add(id);
     if (syncing && snapshotFrom === id) {
+      clearTimeout(snapshotTimer);
       syncing = false;
-      requestSnapshot(`${nameOf(id)} left before answering`);
+      snapshotFrom = null;
+      requestSnapshot(`${name} left before answering`);
     }
-    // One peer, the coordinator, announces the departure so the move is made exactly once.
-    const player = state?.players.find((p) => p.id === id);
-    if (state?.phase === 'playing' && player?.status === 'active' && selfId() === coordinator()) {
-      dispatch({ type: 'PLAYER_LEFT', id });
-    } else {
-      emit();
-    }
+    emit();
+    announceDepartures();
   });
 
   return {
@@ -266,6 +311,7 @@ export function createSync(net, { gapTimeoutMs = GAP_TIMEOUT_MS } = {}) {
       if (left) return;
       left = true;
       clearTimeout(gapTimer);
+      clearTimeout(snapshotTimer);
       net.close();
     },
   };
