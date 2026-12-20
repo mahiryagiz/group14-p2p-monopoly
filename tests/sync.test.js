@@ -254,6 +254,96 @@ describe('error handling', () => {
   });
 });
 
+describe('review fixes', () => {
+  it('announces a departure the coordinator missed while catching up', async () => {
+    vi.useFakeTimers();
+    const room = await openRoom(['a', 'b', 'c'], { gapTimeoutMs: 1000 });
+    const { hub, peers } = room;
+    startGame(room);
+    peers.a.sync.dispatch(roll(2, 3));
+    peers.a.sync.dispatch(END);
+    hub.flush();
+
+    // b's roll is lost on the way to a, so a (the coordinator) has a gap and goes to catch up.
+    peers.b.sync.dispatch(roll(1, 2));
+    hub.flush({ drop: (to, message) => to === 'a' && message.payload?.type === 'ROLL_DICE' });
+    peers.b.sync.dispatch(END);
+    hub.flush();
+    vi.advanceTimersByTime(1000);
+    expect(peers.a.view.syncing).toBe(true);
+
+    peers.c.sync.leave(); // a cannot announce it yet
+    hub.flush(); // a gets its snapshot, then announces
+
+    const announcements = hub.sent.filter((m) => m.type === 'ACTION' && m.payload.type === 'PLAYER_LEFT');
+    expect(announcements).toHaveLength(1);
+    expect(announcements[0].from).toBe('a');
+    expectInSync(peers, ['a', 'b']);
+    expect(peers.b.view.state.players.find((p) => p.id === 'c').status).toBe('left');
+  });
+
+  it('picks a player as coordinator, not a late spectator with a smaller id', async () => {
+    const room = await openRoom(['b', 'c']);
+    const { hub, peers } = room;
+    startGame(room, 'b');
+
+    const late = createSync(hub.net('a')); // smallest id, but only watching
+    peers.a = { sync: late, view: null, events: [] };
+    late.onState((view) => (peers.a.view = view));
+    await late.joinRoom('ROOM1', NAMES.a);
+    hub.flush();
+
+    peers.c.sync.leave();
+    hub.flush();
+
+    const announcements = hub.sent.filter((m) => m.type === 'ACTION' && m.payload.type === 'PLAYER_LEFT');
+    expect(announcements.map((m) => m.from)).toEqual(['b']);
+    expectInSync(peers, ['a', 'b']);
+    expect(peers.a.view.state.phase).toBe('finished');
+  });
+
+  it('does not answer a snapshot request while it is catching up itself', async () => {
+    const room = await openRoom(['a', 'b']);
+    const { hub, peers } = room;
+    startGame(room);
+
+    const late = createSync(hub.net('c'));
+    await late.joinRoom('ROOM1', NAMES.c); // asks a, and is catching up until a answers
+    hub.deliver('c', { type: 'SNAPSHOT_REQUEST', from: 'b', seq: 0 });
+
+    expect(hub.queue.some(({ message }) => message.from === 'c' && message.type === 'SNAPSHOT')).toBe(false);
+  });
+
+  it('asks another peer when a snapshot request goes unanswered', async () => {
+    vi.useFakeTimers();
+    const room = await openRoom(['a', 'b', 'c'], { gapTimeoutMs: 1000 });
+    const { hub, peers } = room;
+    startGame(room);
+    const { seq } = peers.a.view;
+
+    hub.deliver('c', { type: 'ACTION', from: 'a', seq: seq + 1, payload: roll(1, 1), hash: 'deadbeef' });
+    hub.flush({ drop: (to, message) => to === 'c' && message.type === 'SNAPSHOT' }); // a's answer is lost
+    expect(peers.c.view.syncing).toBe(true);
+
+    vi.advanceTimersByTime(2000);
+    hub.flush();
+    expectInSync(peers);
+    expect(peers.c.events.some((e) => /Ali did not answer/.test(e.message))).toBe(true);
+  });
+
+  it('refuses START_GAME from anyone but the room creator', async () => {
+    const room = await openRoom(['a', 'b', 'c']);
+    const { hub, peers } = room;
+    const players = [{ id: 'c', name: 'Can' }, { id: 'a', name: 'Ali' }];
+
+    expect(peers.c.sync.dispatch({ type: 'START_GAME', players }).code).toBe('NOT_HOST');
+    hub.deliver('a', { type: 'ACTION', from: 'c', seq: 1, payload: { type: 'START_GAME', players }, hash: 'x' });
+
+    expect(peers.a.view.state).toBeNull();
+    expect(peers.a.events.at(-1).message).toMatch(/Only the room creator/);
+  });
+});
+
 describe('joining and leaving', () => {
   it('sends the running game to a peer that joins late', async () => {
     const room = await openRoom(['a', 'b']);
