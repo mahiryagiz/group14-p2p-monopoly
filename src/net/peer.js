@@ -5,6 +5,8 @@ import { Peer } from 'peerjs';
 
 const ROOM_PREFIX = 'group14-monopoly-';
 const CONNECTION_TIMEOUT = 15000;
+const HEARTBEAT_INTERVAL = 5000;
+const HEARTBEAT_TIMEOUT = 30000;
 
 function generateRoomCode() {
   const characters = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -21,9 +23,11 @@ export function createNetwork() {
   let playerName = '';
   let hostId = null;
   let resolvePeerList = null;
+  let heartbeatTimer = null;
 
   const connections = new Map();
   const knownPeers = new Map();
+  const lastSeen = new Map();
 
   const messageListeners = [];
   const joinListeners = [];
@@ -86,6 +90,68 @@ export function createNetwork() {
     };
   }
 
+  function removePeer(id, connection) {
+    if (connections.get(id) !== connection) return;
+
+    connections.delete(id);
+    lastSeen.delete(id);
+
+    if (knownPeers.delete(id)) {
+      leaveListeners.forEach(callback => callback(id));
+    }
+  }
+
+  function startHeartbeat() {
+    if (heartbeatTimer !== null) return;
+
+    let previousTick = Date.now();
+
+    heartbeatTimer = setInterval(() => {
+      if (!peer || peer.destroyed) return;
+
+      const now = Date.now();
+
+      // Avoid false disconnects after local timer suspension.
+      if (now - previousTick > HEARTBEAT_INTERVAL * 3) {
+        for (const id of knownPeers.keys()) {
+          lastSeen.set(id, now);
+        }
+      }
+
+      previousTick = now;
+
+      for (const [id, connection] of connections) {
+        if (!knownPeers.has(id)) continue;
+
+        const lastActivity = lastSeen.get(id) ?? now;
+
+        if (now - lastActivity >= HEARTBEAT_TIMEOUT) {
+          removePeer(id, connection);
+          connection.close();
+          continue;
+        }
+
+        if (connection.open) {
+          try {
+            connection.send(controlMessage('PING'));
+          } catch {
+            removePeer(id, connection);
+            connection.close();
+          }
+        }
+      }
+    }, HEARTBEAT_INTERVAL);
+  }
+
+  function stopHeartbeat() {
+    if (heartbeatTimer !== null) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+
+    lastSeen.clear();
+  }
+
   function registerConnection(connection) {
     return new Promise((resolve, reject) => {
       const id = connection.peer;
@@ -99,20 +165,14 @@ export function createNetwork() {
       connections.set(id, connection);
 
       const timeout = setTimeout(() => {
+        removeConnection();
         connection.close();
         reject(new Error('Peer connection timed out.'));
       }, CONNECTION_TIMEOUT);
 
       function removeConnection() {
         clearTimeout(timeout);
-
-        if (connections.get(id) !== connection) return;
-
-        connections.delete(id);
-
-        if (knownPeers.delete(id)) {
-          leaveListeners.forEach(callback => callback(id));
-        }
+        removePeer(id, connection);
       }
 
       function opened() {
@@ -123,6 +183,7 @@ export function createNetwork() {
 
       connection.on('data', message => {
         if (
+          connections.get(id) !== connection ||
           !message ||
           typeof message !== 'object' ||
           message.from !== id
@@ -138,10 +199,13 @@ export function createNetwork() {
             !name.trim() ||
             name.length > 16
           ) {
+            removeConnection();
             connection.close();
             reject(new Error('Invalid peer name.'));
             return;
           }
+
+          lastSeen.set(id, Date.now());
 
           if (!knownPeers.has(id)) {
             const player = { id, name };
@@ -168,6 +232,20 @@ export function createNetwork() {
         }
 
         if (!knownPeers.has(id)) return;
+
+        lastSeen.set(id, Date.now());
+
+        // Heartbeat messages remain in the network layer.
+        if (message.type === 'PING') {
+          if (connection.open) {
+            connection.send(controlMessage('PONG'));
+          }
+          return;
+        }
+
+        if (message.type === 'PONG') {
+          return;
+        }
 
         if (message.type === 'LEAVE') {
           removeConnection();
@@ -229,6 +307,8 @@ export function createNetwork() {
 
     hostId = peer.id;
 
+    startHeartbeat();
+
     return code;
   }
 
@@ -287,6 +367,8 @@ export function createNetwork() {
         })
       );
 
+      startHeartbeat();
+
       return { hostId, code };
     } catch (error) {
       close();
@@ -312,6 +394,8 @@ export function createNetwork() {
   }
 
   function close() {
+    stopHeartbeat();
+
     if (peer?.open) {
       broadcast(controlMessage('LEAVE'));
     }
@@ -332,6 +416,7 @@ export function createNetwork() {
 
     hostId = null;
     playerName = '';
+    resolvePeerList = null;
   }
 
   return {
