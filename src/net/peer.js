@@ -18,11 +18,27 @@ function generateRoomCode() {
 
 export function createNetwork() {
   let peer = null;
+  let playerName = '';
+  let hostId = null;
 
   const connections = new Map();
+  const knownPeers = new Map();
+
   const messageListeners = [];
   const joinListeners = [];
   const leaveListeners = [];
+
+  function validateName(name) {
+    if (
+      typeof name !== 'string' ||
+      !name.trim() ||
+      name.trim().length > 16
+    ) {
+      throw new Error('Enter a valid player name.');
+    }
+
+    return name.trim();
+  }
 
   function initializePeer(id) {
     return new Promise((resolve, reject) => {
@@ -40,24 +56,138 @@ export function createNetwork() {
         resolve(instance.id);
       });
 
-      instance.on('error', error => {
-        clearTimeout(timeout);
+      instance.on('connection', connection => {
+        registerConnection(connection).catch(() => {
+          connection.close();
+        });
+      });
 
+      instance.on('error', error => {
         if (!instance.open) {
+          clearTimeout(timeout);
           instance.destroy();
+
           if (peer === instance) peer = null;
+
           reject(error);
         }
       });
     });
   }
 
+  function controlMessage(type, payload = {}) {
+    return {
+      type,
+      from: peer.id,
+      seq: 0,
+      payload,
+      hash: null,
+    };
+  }
+
+  function registerConnection(connection) {
+    return new Promise((resolve, reject) => {
+      const id = connection.peer;
+
+      if (connections.has(id)) {
+        connection.close();
+        reject(new Error('Duplicate connection.'));
+        return;
+      }
+
+      connections.set(id, connection);
+
+      const timeout = setTimeout(() => {
+        connection.close();
+        reject(new Error('Peer connection timed out.'));
+      }, CONNECTION_TIMEOUT);
+
+      function removeConnection() {
+        clearTimeout(timeout);
+
+        if (connections.get(id) !== connection) return;
+
+        connections.delete(id);
+
+        if (knownPeers.delete(id)) {
+          leaveListeners.forEach(callback => callback(id));
+        }
+      }
+
+      function opened() {
+        connection.send(
+          controlMessage('HELLO', { name: playerName })
+        );
+      }
+
+      connection.on('data', message => {
+        if (
+          !message ||
+          typeof message !== 'object' ||
+          message.from !== id
+        ) {
+          return;
+        }
+
+        if (message.type === 'HELLO') {
+          const name = message.payload?.name;
+
+          if (
+            typeof name !== 'string' ||
+            !name.trim() ||
+            name.length > 16
+          ) {
+            connection.close();
+            reject(new Error('Invalid peer name.'));
+            return;
+          }
+
+          if (!knownPeers.has(id)) {
+            const player = { id, name };
+
+            knownPeers.set(id, player);
+            joinListeners.forEach(callback => callback(player));
+          }
+
+          clearTimeout(timeout);
+          resolve(id);
+          return;
+        }
+
+        if (!knownPeers.has(id)) return;
+
+        if (message.type === 'LEAVE') {
+          removeConnection();
+          connection.close();
+          return;
+        }
+
+        if (message.type === 'PEERS') {
+          return;
+        }
+
+        messageListeners.forEach(callback => callback(message));
+      });
+
+      connection.on('close', () => {
+        removeConnection();
+        reject(new Error('Peer connection closed.'));
+      });
+
+      connection.on('error', error => {
+        removeConnection();
+        connection.close();
+        reject(error);
+      });
+
+      connection.on('open', opened);
+
+      if (connection.open) opened();
+    });
+  }
+
   async function createRoom(name) {
-    if (typeof name !== 'string' ||
-        !name.trim() ||
-        name.trim().length > 16) {
-      throw new Error('Enter a valid player name.');
-    }
+    playerName = validateName(name);
 
     if (peer) {
       throw new Error('A connection already exists.');
@@ -67,11 +197,41 @@ export function createNetwork() {
 
     await initializePeer(ROOM_PREFIX + code);
 
+    hostId = peer.id;
+
     return code;
   }
 
   async function joinRoom(code, name) {
-    throw new Error('Joining rooms is not implemented yet.');
+    playerName = validateName(name);
+
+    if (peer) {
+      throw new Error('A connection already exists.');
+    }
+
+    code = String(code).trim().toUpperCase();
+
+    if (!/^[A-Z2-9]{6}$/.test(code)) {
+      throw new Error('Invalid room code.');
+    }
+
+    hostId = ROOM_PREFIX + code;
+
+    try {
+      await initializePeer();
+
+      const connection = peer.connect(hostId, {
+        reliable: true,
+        serialization: 'json',
+      });
+
+      await registerConnection(connection);
+
+      return { hostId, code };
+    } catch (error) {
+      close();
+      throw error;
+    }
   }
 
   function send(peerId, message) {
@@ -89,16 +249,26 @@ export function createNetwork() {
   }
 
   function close() {
-    for (const connection of connections.values()) {
-      connection.close();
+    if (peer?.open) {
+      broadcast(controlMessage('LEAVE'));
     }
 
+    const activeConnections = [...connections.values()];
+
     connections.clear();
+    knownPeers.clear();
+
+    for (const connection of activeConnections) {
+      connection.close();
+    }
 
     if (peer) {
       peer.destroy();
       peer = null;
     }
+
+    hostId = null;
+    playerName = '';
   }
 
   return {
