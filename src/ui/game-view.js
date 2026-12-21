@@ -86,7 +86,7 @@ export function createGameView({ dispatch, onRestart, onLeave }) {
     network.update(view);
   }
 
-  return { element, update, showTraffic: network.showTraffic };
+  return { element, update, learnNames: network.learnNames, showTraffic: network.showTraffic };
 }
 
 function createDie(value) {
@@ -115,11 +115,14 @@ function createNetworkPanel() {
   const peerList = h('p', { class: 'status' });
   const traffic = h('ol', { class: 'traffic' });
   const element = h('div', { class: 'panel network' }, h('h2', {}, 'Peer-to-peer sync'), summary, peerList, traffic);
-  let names = new Map();
+  const names = new Map(); // kept after a peer leaves, for its last messages
+
+  function learnNames(peers) {
+    for (const { id, name } of peers) names.set(id, name);
+  }
 
   function update({ mode, seq, hash, peers, selfId, syncing }) {
     element.hidden = mode === 'local';
-    names = new Map([...names, ...peers.map((p) => [p.id, p.name])]);
     summary.replaceChildren(
       h('span', {}, `seq ${seq}`),
       h('span', {}, `hash ${hash}`),
@@ -136,5 +139,5 @@ function createNetworkPanel() {
     while (traffic.children.length > TRAFFIC_LIMIT) traffic.lastChild.remove();
   }
 
-  return { element, update, showTraffic };
+  return { element, update, learnNames, showTraffic };
 }
