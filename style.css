@@ -209,6 +209,7 @@ aside { display: grid; gap: 12px; }
   .game { grid-template-columns: minmax(0, 1fr); padding: 8px; }
 }
 @media (max-width: 480px) {
+  .square-icon { height: 1.2em; margin-top: 2px; font-size: 1.2em; line-height: 1.2; }
   .board-center button { min-height: 40px; padding: 0 10px; font-size: 0.85rem; }
 }
 @media (prefers-reduced-motion: reduce) {
