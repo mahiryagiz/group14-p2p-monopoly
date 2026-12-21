@@ -126,7 +126,19 @@ vi.mock('peerjs', () => {
       Promise.resolve().then(() => {
         const remote = mock.peers.get(id);
 
-        if (!remote || remote.destroyed) return;
+        if (!remote || remote.destroyed) {
+  if (!mock.blocked.has(id)) {
+    this.emit(
+      'error',
+      Object.assign(
+        new Error(`Could not connect to peer ${id}`),
+        { type: 'peer-unavailable' }
+      )
+    );
+  }
+
+  return;
+}
         if (outgoing.closed) return;
 
         const incoming = new MockConnection(
@@ -495,8 +507,10 @@ describe('P2P network', () => {
     expect(left).toHaveBeenCalledWith(guestId);
   });
 
-  it('times out when joining a nonexistent room', async () => {
-    const guest = makeNetwork();
+ it('times out when the connection server does not respond', async () => {
+  const guest = makeNetwork();
+
+  mock.blocked.add('group14-monopoly-ZZZZZZ');
 
     const attempt = guest.joinRoom(
       'ZZZZZZ',
@@ -512,6 +526,41 @@ describe('P2P network', () => {
     await assertion;
 
     expect(guest.selfId()).toBeNull();
+  });
+
+it('rejects a nonexistent room without waiting for timeout', async () => {
+  const guest = makeNetwork();
+  const startedAt = Date.now();
+
+  await expect(
+    guest.joinRoom('ABCDEF', 'Eren')
+  ).rejects.toThrow('Room ABCDEF was not found.');
+
+  expect(Date.now() - startedAt).toBe(0);
+  expect(guest.selfId()).toBeNull();
+  expect(mock.peers.size).toBe(0);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+  it('can create and join a room after a failed join attempt', async () => {
+    const host = makeNetwork();
+    const guest = makeNetwork();
+
+    await expect(
+      host.joinRoom('ABCDEF', 'Ulac')
+    ).rejects.toThrow('Room ABCDEF was not found.');
+
+    expect(host.selfId()).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
+
+    const code = await host.createRoom('Ulac');
+
+    const result = await guest.joinRoom(code, 'Eren');
+
+    expect(result).toEqual({
+      hostId: host.selfId(),
+      code,
+    });
   });
 
   it('cleans up the peer and heartbeat timer on close', async () => {

@@ -23,6 +23,7 @@ export function createNetwork() {
   let playerName = '';
   let hostId = null;
   let resolvePeerList = null;
+  let rejectRoomJoin = null;
   let heartbeatTimer = null;
 
   const connections = new Map();
@@ -68,15 +69,25 @@ export function createNetwork() {
       });
 
       instance.on('error', error => {
-        if (!instance.open) {
-          clearTimeout(timeout);
-          instance.destroy();
+  if (peer !== instance) return;
 
-          if (peer === instance) peer = null;
+  if (!instance.open) {
+    clearTimeout(timeout);
+    instance.destroy();
 
-          reject(error);
-        }
-      });
+    if (peer === instance) peer = null;
+
+    reject(error);
+    return;
+  }
+
+  if (
+    error.type === 'peer-unavailable' &&
+    rejectRoomJoin
+  ) {
+    rejectRoomJoin(error);
+  }
+});
     });
   }
 
@@ -331,18 +342,22 @@ export function createNetwork() {
     try {
       await initializePeer();
 
-      const hostConnection = peer.connect(hostId, {
-        reliable: true,
-        serialization: 'json',
-      });
-
       const peerListPromise = new Promise((resolve, reject) => {
-        resolvePeerList = resolve;
+  resolvePeerList = resolve;
 
-        listTimeout = setTimeout(() => {
-          reject(new Error('Peer list timed out.'));
-        }, CONNECTION_TIMEOUT);
-      });
+  rejectRoomJoin = () => {
+    reject(new Error(`Room ${code} was not found.`));
+  };
+
+  listTimeout = setTimeout(() => {
+    reject(new Error('Peer list timed out.'));
+  }, CONNECTION_TIMEOUT);
+});
+
+const hostConnection = peer.connect(hostId, {
+  reliable: true,
+  serialization: 'json',
+});
 
       const [, ids] = await Promise.all([
         registerConnection(hostConnection),
@@ -350,9 +365,10 @@ export function createNetwork() {
       ]);
 
       clearTimeout(listTimeout);
-      resolvePeerList = null;
+resolvePeerList = null;
+rejectRoomJoin = null;
 
-      await Promise.all(
+await Promise.all(
         ids.map(id => {
           if (knownPeers.has(id)) {
             return Promise.resolve(id);
@@ -374,9 +390,10 @@ export function createNetwork() {
       close();
       throw error;
     } finally {
-      clearTimeout(listTimeout);
-      resolvePeerList = null;
-    }
+  clearTimeout(listTimeout);
+  resolvePeerList = null;
+  rejectRoomJoin = null;
+}
   }
 
   function send(peerId, message) {
@@ -415,8 +432,9 @@ export function createNetwork() {
     }
 
     hostId = null;
-    playerName = '';
-    resolvePeerList = null;
+playerName = '';
+resolvePeerList = null;
+rejectRoomJoin = null;
   }
 
   return {
