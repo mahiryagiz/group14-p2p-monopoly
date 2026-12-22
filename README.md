@@ -42,7 +42,7 @@ Every peer runs the same four layers:
 | Game logic | `src/game/` | Rules as pure functions | `createInitialState`, `validateAction`, `applyAction` |
 | P2P network | `src/net/` | Full mesh of WebRTC channels | `createRoom`, `joinRoom`, `send`, `broadcast`, `close`, `selfId`, `onMessage`, `onPeerJoin`, `onPeerLeave` |
 
-The public PeerJS server only helps browsers find each other. Moves travel over the WebRTC channels between the peers. If two networks allow no direct path, PeerJS can fall back to a TURN relay, which only forwards encrypted traffic.
+The public PeerJS server only helps browsers find each other. Moves travel over the WebRTC channels between the peers.
 
 ### Messages
 
@@ -73,5 +73,6 @@ The public PeerJS server only helps browsers find each other. Moves travel over 
 - The current player's own browser rolls the dice, so a modified client could choose its roll.
 - After the room creator leaves, the game goes on but nobody new can join.
 - Reloading the page counts as leaving the game.
-- Some networks block WebRTC. **Play on this device** still works there.
+- There is no TURN relay: the ones built into PeerJS are offline. Players on networks without a direct path to each other, such as mobile data, may not be able to join. **Play on this device** works on any network.
+- Closing a tab can take up to 30 s to be noticed. **Leave game** is noticed at once.
 - In a stress test with far more lost and reordered messages than normal play, 4 of 1,500 simulated games ended out of sync.
