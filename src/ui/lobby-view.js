@@ -6,7 +6,7 @@ import { h, toast } from './dom.js';
 
 export function createHomeView({ roomCode, onCreate, onJoin, onLocal }) {
   const name = h('input', { id: 'name', maxlength: MAX_NAME_LENGTH, autocomplete: 'nickname', placeholder: 'e.g. Ayşe' });
-  const code = h('input', { id: 'code', class: 'code-input', maxlength: 8, autocomplete: 'off', placeholder: 'ABCDE' });
+  const code = h('input', { id: 'code', class: 'code-input', maxlength: 8, autocomplete: 'off', placeholder: 'ABCDEF' });
   const count = h(
     'select',
     { id: 'count' },

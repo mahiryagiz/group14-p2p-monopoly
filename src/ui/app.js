@@ -45,6 +45,7 @@ export function startApp({ root, createOnlineSync, createLocalSync }) {
     current.onState((view) => {
       if (current !== sync) return; // a room we already left
       lastView = view;
+      game.learnNames(view.peers); // messages are already logged in the waiting room
       const screen = view.state ? game : waiting;
       screen.update(view);
       if (!screen.element.isConnected) show(screen.element);
